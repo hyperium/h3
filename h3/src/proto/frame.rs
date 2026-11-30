@@ -127,7 +127,7 @@ impl Frame<PayloadLen> {
             | FrameType::H2_CONTINUATION => Err(FrameError::UnsupportedFrame(ty.0)),
             FrameType::WEBTRANSPORT_BI_STREAM | FrameType::DATA => unreachable!(),
             _ => {
-                buf.advance(len as usize);
+                payload.advance(len as usize);
                 //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.8
                 //# Endpoints MUST
                 //# NOT consider these frames to have any meaning upon receipt.
@@ -136,6 +136,15 @@ impl Frame<PayloadLen> {
         };
 
         if let Ok(_frame) = &frame {
+            //= https://www.rfc-editor.org/rfc/rfc9114#section-7.1
+            //# A frame payload that contains additional bytes
+            //# after the identified fields or a frame payload that terminates before
+            //# the end of the identified fields MUST be treated as a connection
+            //# error of type H3_FRAME_ERROR.
+            if payload.has_remaining() {
+                return Err(FrameError::Malformed);
+            }
+
             #[cfg(feature = "tracing")]
             trace!(
                 "got frame {:?}, len: {}, remaining: {}",
@@ -624,6 +633,32 @@ mod tests {
         let mut buf = Cursor::new(&[22, 4, 0, 255, 128, 0, 3, 1, 2]);
         assert_matches!(Frame::decode(&mut buf), Err(FrameError::UnknownFrame(22)));
         assert_matches!(Frame::decode(&mut buf), Ok(Frame::CancelPush(PushId(2))));
+    }
+
+    #[test]
+    fn single_integer_frames_reject_trailing_payload() {
+        //= https://www.rfc-editor.org/rfc/rfc9114#section-7.1
+        //= type=test
+        //# A frame payload that contains additional bytes
+        //# after the identified fields or a frame payload that terminates before
+        //# the end of the identified fields MUST be treated as a connection
+        //# error of type H3_FRAME_ERROR.
+        for ty in [
+            FrameType::CANCEL_PUSH,
+            FrameType::GOAWAY,
+            FrameType::MAX_PUSH_ID,
+        ] {
+            let mut buf = Cursor::new([ty.0 as u8, 2, 0, 0]);
+            assert_matches!(Frame::decode(&mut buf), Err(FrameError::Malformed));
+        }
+    }
+
+    #[test]
+    fn single_integer_frame_leaves_following_frame() {
+        let mut buf = Cursor::new([7, 2, 0x40, 0, 13, 1, 5]);
+        assert_matches!(Frame::decode(&mut buf), Ok(Frame::Goaway(VarInt(0))));
+        assert_matches!(Frame::decode(&mut buf), Ok(Frame::MaxPushId(PushId(5))));
+        assert!(!buf.has_remaining());
     }
 
     #[test]
