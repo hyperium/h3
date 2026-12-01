@@ -45,6 +45,17 @@ impl Decode for SessionId {
 
 impl From<StreamId> for SessionId {
     fn from(value: StreamId) -> Self {
-        Self(value.index())
+        Self(value.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_id_preserves_connect_stream_id() {
+        let stream_id = StreamId::try_from(4).unwrap();
+        assert_eq!(SessionId::from(stream_id).into_inner(), 4);
     }
 }
