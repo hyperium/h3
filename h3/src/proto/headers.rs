@@ -29,7 +29,7 @@ impl Header {
         fields: HeaderMap,
         ext: Extensions,
     ) -> Result<Self, HeaderError> {
-        match (uri.authority(), fields.get("host")) {
+        match (uri.authority(), single_host(&fields)?) {
             (None, None) => Err(HeaderError::MissingAuthority),
             (Some(a), Some(h)) if a.as_str() != h => Err(HeaderError::ContradictedAuthority),
             _ => Ok(Self {
@@ -80,7 +80,7 @@ impl Header {
         //# If the scheme does not have a mandatory authority component and none
         //# is provided in the request target, the request MUST NOT contain the
         //# :authority pseudo-header or Host header fields.
-        match (self.pseudo.authority, self.fields.get("host")) {
+        match (self.pseudo.authority, single_host(&self.fields)?) {
             (None, None) => return Err(HeaderError::MissingAuthority),
             (Some(a), None) => uri = uri.authority(a.as_str().as_bytes()),
             (None, Some(h)) => uri = uri.authority(h.as_bytes()),
@@ -226,23 +226,23 @@ impl TryFrom<Vec<HeaderField>> for Header {
                     return Err(HeaderError::PseudoAfterRegularField)
                 }
                 Field::Method(m) => {
-                    pseudo.method = Some(m);
+                    set_pseudo(&mut pseudo.method, m, ":method")?;
                     pseudo.len += 1;
                 }
                 Field::Scheme(s) => {
-                    pseudo.scheme = Some(s);
+                    set_pseudo(&mut pseudo.scheme, s, ":scheme")?;
                     pseudo.len += 1;
                 }
                 Field::Authority(a) => {
-                    pseudo.authority = Some(a);
+                    set_pseudo(&mut pseudo.authority, a, ":authority")?;
                     pseudo.len += 1;
                 }
                 Field::Path(p) => {
-                    pseudo.path = Some(p);
+                    set_pseudo(&mut pseudo.path, p, ":path")?;
                     pseudo.len += 1;
                 }
                 Field::Status(s) => {
-                    pseudo.status = Some(s);
+                    set_pseudo(&mut pseudo.status, s, ":status")?;
                     pseudo.len += 1;
                 }
                 Field::Header((n, v)) => {
@@ -250,7 +250,7 @@ impl TryFrom<Vec<HeaderField>> for Header {
                     fields.append(n, v);
                 }
                 Field::Protocol(p) => {
-                    pseudo.protocol = Some(p);
+                    set_pseudo(&mut pseudo.protocol, p, ":protocol")?;
                     pseudo.len += 1;
                 }
             }
@@ -258,6 +258,24 @@ impl TryFrom<Vec<HeaderField>> for Header {
 
         Ok(Header { pseudo, fields })
     }
+}
+
+fn single_host(fields: &HeaderMap) -> Result<Option<&HeaderValue>, HeaderError> {
+    let values = fields.get_all(header::HOST);
+    let mut values = values.iter();
+    let host = values.next();
+    if values.next().is_some() {
+        return Err(HeaderError::DuplicateHost);
+    }
+    Ok(host)
+}
+
+fn set_pseudo<T>(slot: &mut Option<T>, value: T, name: &'static str) -> Result<(), HeaderError> {
+    if slot.is_some() {
+        return Err(HeaderError::DuplicatePseudoHeader(name));
+    }
+    *slot = Some(value);
+    Ok(())
 }
 
 enum Field {
@@ -466,6 +484,8 @@ pub enum HeaderError {
     MissingAuthority,
     ContradictedAuthority,
     PseudoAfterRegularField,
+    DuplicatePseudoHeader(&'static str),
+    DuplicateHost,
 }
 
 impl HeaderError {
@@ -503,6 +523,10 @@ impl fmt::Display for HeaderError {
             HeaderError::ContradictedAuthority => {
                 write!(f, "uri and authority field are in contradiction")
             }
+            HeaderError::DuplicatePseudoHeader(name) => {
+                write!(f, "duplicate pseudo-header field: {}", name)
+            }
+            HeaderError::DuplicateHost => write!(f, "multiple host header fields"),
             HeaderError::PseudoAfterRegularField => {
                 write!(
                     f,
@@ -667,6 +691,59 @@ mod tests {
                 value: std::borrow::Cow::Borrowed(b"other-header-value")
             },]
         );
+    }
+
+    #[test]
+    fn rejects_duplicate_pseudo_headers() {
+        //= https://www.rfc-editor.org/rfc/rfc9114#section-4.3.1
+        //= type=test
+        //# All HTTP/3 requests MUST include exactly one value for the :method,
+        //# :scheme, and :path pseudo-header fields, unless the request is a
+        //# CONNECT request; see Section 4.4.
+
+        //= https://www.rfc-editor.org/rfc/rfc9114#section-4.3.2
+        //= type=test
+        //# For responses, a single ":status" pseudo-header field is defined that
+        //# carries the HTTP status code; see Section 15 of [HTTP].
+        for (name, value) in [
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", "test.com"),
+            (":path", "/"),
+            (":status", "200"),
+            (":protocol", "webtransport"),
+        ] {
+            assert_matches!(
+                Header::try_from(vec![(name, value).into(), (name, value).into()]),
+                Err(HeaderError::DuplicatePseudoHeader(duplicate)) if duplicate == name
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_host_in_requests() {
+        for second_host in ["test.com", "other.com"] {
+            let headers = Header::try_from(vec![
+                (":method", "GET").into(),
+                (":authority", "test.com").into(),
+                ("host", "test.com").into(),
+                ("host", second_host).into(),
+            ])
+            .unwrap();
+            assert_matches!(
+                headers.clone().into_request_parts(),
+                Err(HeaderError::DuplicateHost)
+            );
+            assert_matches!(
+                Header::request(
+                    Method::GET,
+                    Uri::from_static("https://test.com/"),
+                    headers.into_fields(),
+                    Extensions::new(),
+                ),
+                Err(HeaderError::DuplicateHost)
+            );
+        }
     }
 
     #[test]
