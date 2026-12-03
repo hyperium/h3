@@ -59,3 +59,9 @@ mod tests {
         assert_eq!(SessionId::from(stream_id).into_inner(), 4);
     }
 }
+
+impl From<SessionId> for u64 {
+    fn from(value: SessionId) -> Self {
+        value.0
+    }
+}
