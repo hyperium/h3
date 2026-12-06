@@ -249,9 +249,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
     TEXT[!MUST,implication]:       This pseudo-header field MUST NOT be empty for "http" or "https"
     TEXT[!MUST,implication]:       URIs; "http" or "https" URIs that do not contain a path component
     TEXT[!MUST,implication]:       MUST include a value of / (ASCII 0x2f).
-    TEXT[!MUST,implication]:    All HTTP/3 requests MUST include exactly one value for the :method,
-    TEXT[!MUST,implication]:    :scheme, and :path pseudo-header fields, unless the request is a
-    TEXT[!MUST,implication]:    CONNECT request; see Section 4.4.
+    TEXT[!MUST,implication,test]:    All HTTP/3 requests MUST include exactly one value for the :method,
+    TEXT[!MUST,implication,test]:    :scheme, and :path pseudo-header fields, unless the request is a
+    TEXT[!MUST,implication,test]:    CONNECT request; see Section 4.4.
     TEXT[!MUST,implementation,test]:    If the :scheme pseudo-header field identifies a scheme that has a
     TEXT[!MUST,implementation,test]:    mandatory authority component (including "http" and "https"), the
     TEXT[!MUST,implementation,test]:    request MUST contain either an :authority pseudo-header field or a
@@ -264,8 +264,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
     TEXT[!MUST,todo]:    :authority pseudo-header or Host header fields.
 
   SECTION: [Response Pseudo-Header Fields](#section-4.3.2)
-    TEXT[implication]:    For responses, a single ":status" pseudo-header field is defined that
-    TEXT[implication]:    carries the HTTP status code; see Section 15 of [HTTP].
+    TEXT[implication,test]:    For responses, a single ":status" pseudo-header field is defined that
+    TEXT[implication,test]:    carries the HTTP status code; see Section 15 of [HTTP].
     TEXT[!MUST,implication]: This pseudo-
     TEXT[!MUST,implication]:    header field MUST be included in all responses; otherwise, the
     TEXT[!MUST,implication]:    response is malformed (see Section 4.1.2).
