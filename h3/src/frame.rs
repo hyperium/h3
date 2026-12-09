@@ -24,7 +24,8 @@ pub struct FrameStream<S, B> {
     pub stream: BufRecvStream<S, B>,
     // Already read data from the stream
     decoder: FrameDecoder,
-    remaining_data: usize,
+    // None denotes a payload that runs until the stream ends.
+    remaining_data: Option<usize>,
 }
 
 impl<S, B> FrameStream<S, B> {
@@ -32,7 +33,7 @@ impl<S, B> FrameStream<S, B> {
         Self {
             stream,
             decoder: FrameDecoder::default(),
-            remaining_data: 0,
+            remaining_data: Some(0),
         }
     }
 
@@ -64,19 +65,22 @@ where
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Option<Frame<PayloadLen>>, FrameStreamError>> {
+        if matches!(self.remaining_data, Some(1..)) && self.is_eos() {
+            return Poll::Ready(Err(FrameStreamError::UnexpectedEnd));
+        }
         assert!(
-            self.remaining_data == 0,
+            !self.has_data(),
             "There is still data to read, please call poll_data() until it returns None."
         );
 
         loop {
             match self.decoder.decode(self.stream.buf_mut())? {
                 Some(Frame::Data(PayloadLen(len))) => {
-                    self.remaining_data = len;
+                    self.remaining_data = Some(len);
                     return Poll::Ready(Ok(Some(Frame::Data(PayloadLen(len)))));
                 }
                 frame @ Some(Frame::WebTransportStream(_)) => {
-                    self.remaining_data = usize::MAX;
+                    self.remaining_data = None;
                     return Poll::Ready(Ok(frame));
                 }
                 Some(frame) => return Poll::Ready(Ok(Some(frame))),
@@ -100,15 +104,14 @@ where
         }
     }
 
-    /// Retrieves the next piece of data in an incoming data packet or webtransport stream
+    /// Retrieves the next chunk of the current payload.
     ///
-    ///
-    /// WebTransport bidirectional payload has no finite length and is processed until the end of the stream.
+    /// Returns `UnexpectedEnd` if the stream ends before the declared length is received.
     pub fn poll_data(
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Option<impl Buf>, FrameStreamError>> {
-        if self.remaining_data == 0 {
+        if !self.has_data() {
             return Poll::Ready(Ok(None));
         };
 
@@ -117,19 +120,26 @@ where
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Pending => false,
         };
-        let data = self.stream.buf_mut().take_chunk(self.remaining_data);
+        let data = self
+            .stream
+            .buf_mut()
+            .take_chunk(self.remaining_data.unwrap_or(usize::MAX));
 
-        match (data, end) {
-            (None, true) => Poll::Ready(Ok(None)),
-            (None, false) => Poll::Pending,
-            (Some(d), true)
-                if d.remaining() < self.remaining_data
-                    && !self.stream.buf_mut().has_remaining() =>
+        match (data, end, self.remaining_data) {
+            (None, true, None) => Poll::Ready(Ok(None)),
+            //= https://www.rfc-editor.org/rfc/rfc9114#section-7.1
+            //# When a stream terminates cleanly, if the last frame on the
+            //# stream was truncated, this MUST be treated as a connection
+            //# error of type H3_FRAME_ERROR.
+            (None, true, Some(_)) => Poll::Ready(Err(FrameStreamError::UnexpectedEnd)),
+            (None, false, _) => Poll::Pending,
+            (Some(d), true, Some(remaining))
+                if d.remaining() < remaining && !self.stream.buf_mut().has_remaining() =>
             {
                 Poll::Ready(Err(FrameStreamError::UnexpectedEnd))
             }
-            (Some(d), _) => {
-                self.remaining_data -= d.remaining();
+            (Some(d), _, remaining) => {
+                self.remaining_data = remaining.map(|remaining| remaining - d.remaining());
                 Poll::Ready(Ok(Some(d)))
             }
         }
@@ -141,7 +151,7 @@ where
     }
 
     pub(crate) fn has_data(&self) -> bool {
-        self.remaining_data != 0
+        self.remaining_data != Some(0)
     }
 
     pub(crate) fn is_eos(&self) -> bool {
@@ -201,7 +211,7 @@ where
             FrameStream {
                 stream: send,
                 decoder: FrameDecoder::default(),
-                remaining_data: 0,
+                remaining_data: Some(0),
             },
             FrameStream {
                 stream: recv,
@@ -568,6 +578,57 @@ mod tests {
             |cx| to_bytes(stream.poll_data(cx)),
             Err(FrameStreamError::UnexpectedEnd)
         );
+    }
+
+    #[tokio::test]
+    async fn poll_data_truncated_when_end_arrives_after_the_data() {
+        let mut recv = FakeRecv::default();
+        let mut buf = BytesMut::new();
+
+        FrameType::DATA.encode(&mut buf);
+        VarInt::from(4u32).encode(&mut buf);
+        recv.chunk(buf.freeze());
+        recv.chunk(Bytes::from_static(b"b"));
+        let mut stream: FrameStream<_, ()> = FrameStream::new(BufRecvStream::new(recv));
+
+        assert_poll_matches!(
+            |cx| stream.poll_next(cx),
+            Ok(Some(Frame::Data(PayloadLen(4))))
+        );
+        assert_poll_matches!(
+            |cx| to_bytes(stream.poll_data(cx)),
+            Ok(Some(b)) if b.remaining() == 1
+        );
+        assert_poll_matches!(
+            |cx| to_bytes(stream.poll_data(cx)),
+            Err(FrameStreamError::UnexpectedEnd)
+        );
+        assert_poll_matches!(
+            |cx| stream.poll_next(cx),
+            Err(FrameStreamError::UnexpectedEnd)
+        );
+    }
+
+    #[tokio::test]
+    async fn poll_webtransport_data_until_end() {
+        let mut recv = FakeRecv::default();
+        let mut buf = BytesMut::new();
+
+        FrameType::WEBTRANSPORT_BI_STREAM.encode(&mut buf);
+        VarInt::from(0u32).encode(&mut buf);
+        buf.put_slice(b"b");
+        recv.chunk(buf.freeze());
+        let mut stream: FrameStream<_, ()> = FrameStream::new(BufRecvStream::new(recv));
+
+        assert_poll_matches!(
+            |cx| stream.poll_next(cx),
+            Ok(Some(Frame::WebTransportStream(_)))
+        );
+        assert_poll_matches!(
+            |cx| to_bytes(stream.poll_data(cx)),
+            Ok(Some(b)) if b.remaining() == 1
+        );
+        assert_poll_matches!(|cx| to_bytes(stream.poll_data(cx)), Ok(None));
     }
 
     #[tokio::test]
