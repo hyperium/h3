@@ -435,13 +435,14 @@ where
                 //# Only one control stream per peer is permitted;
                 //# receipt of a second stream claiming to be a control stream MUST be
                 //# treated as a connection error of type H3_STREAM_CREATION_ERROR.
-                AcceptedRecvStream::Control(s) => {
+                AcceptedRecvStream::Control(mut s) => {
                     if self.control_recv.is_some() {
                         return Err(self.handle_connection_error(InternalConnectionError::new(
                             Code::H3_STREAM_CREATION_ERROR,
                             "got two control streams".to_string(),
                         )));
                     }
+                    s.set_shared(self.shared.clone());
                     self.control_recv = Some(s);
                 }
                 enc @ AcceptedRecvStream::Encoder(_) => {
@@ -530,7 +531,7 @@ where
             }
         };
 
-        let res = match ready!(recv.poll_next(cx)) {
+        let res = match ready!(recv.poll_next_frame(cx, !self.got_peer_settings)) {
             Err(FrameStreamError::Quic(StreamErrorIncoming::ConnectionErrorIncoming {
                 connection_error,
             })) => return Poll::Ready(Err(self.handle_connection_error(connection_error))),
@@ -609,19 +610,6 @@ where
                         ),
                     )));
                 }
-            }
-            Ok(Some(frame)) if !self.got_peer_settings => {
-                // We received a frame before the settings frame
-                //= https://www.rfc-editor.org/rfc/rfc9114#section-6.2.1
-                //# If the first frame of the control stream is any other frame
-                //# type, this MUST be treated as a connection error of type
-                //# H3_MISSING_SETTINGS.
-                return Poll::Ready(Err(self.handle_connection_error(
-                    InternalConnectionError::new(
-                        Code::H3_MISSING_SETTINGS,
-                        format!("received frame {:?} before settings", frame),
-                    ),
-                )));
             }
             Ok(Some(
                 frame @ Frame::Goaway(_)
