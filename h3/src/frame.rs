@@ -149,10 +149,14 @@ where
             return Poll::Ready(Ok(None));
         };
 
-        let end = match self.try_recv(cx) {
-            Poll::Ready(Ok(end)) => end,
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-            Poll::Pending => false,
+        let end = if self.stream.buf().has_remaining() {
+            self.stream.is_eos()
+        } else {
+            match self.try_recv(cx) {
+                Poll::Ready(Ok(end)) => end,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
         };
         let data = self.stream.buf_mut().take_chunk(
             self.remaining_data
@@ -630,6 +634,7 @@ mod tests {
     #[tokio::test]
     async fn poll_data_split() {
         let mut recv = FakeRecv::default();
+        let poll_count = recv.poll_count.clone();
         let mut buf = BytesMut::with_capacity(64);
 
         // Body is split into two bufs
@@ -651,10 +656,12 @@ mod tests {
             |cx| to_bytes(stream.poll_data(cx)),
             Ok(Some(b)) if b.remaining() == 2
         );
+        assert_eq!(poll_count.get(), 1);
         assert_poll_matches!(
             |cx| to_bytes(stream.poll_data(cx)),
             Ok(Some(b)) if b.remaining() == 2
         );
+        assert_eq!(poll_count.get(), 2);
     }
 
     #[tokio::test]
@@ -672,6 +679,10 @@ mod tests {
         assert_poll_matches!(
             |cx| stream.poll_next(cx),
             Ok(Some(Frame::Data(PayloadLen(4))))
+        );
+        assert_poll_matches!(
+            |cx| to_bytes(stream.poll_data(cx)),
+            Ok(Some(b)) if &*b == b"b"
         );
         assert_poll_matches!(
             |cx| to_bytes(stream.poll_data(cx)),
@@ -910,6 +921,7 @@ mod tests {
         buf.truncate(0);
         buf.put_slice(&b"dy"[..]);
         stream.stream.buf_mut().push_bytes(&mut buf.freeze());
+        assert_poll_matches!(|cx| stream.try_recv(cx), Ok(true));
 
         assert_poll_matches!(
             |cx| to_bytes(stream.poll_data(cx)),
