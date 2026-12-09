@@ -6,19 +6,24 @@ use bytes::{Buf, Bytes};
 #[derive(Debug)]
 pub(crate) struct BufList<T> {
     bufs: VecDeque<T>,
+    /// Cached sum of the inner buffers' remaining bytes. This relies on the
+    /// `Buf` guarantee that `remaining()` stays stable between calls that
+    /// advance the buffer.
+    remaining: usize,
 }
 
 impl<T: Buf> BufList<T> {
     pub(crate) fn new() -> BufList<T> {
         BufList {
             bufs: VecDeque::new(),
+            remaining: 0,
         }
     }
 
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn push(&mut self, buf: T) {
         debug_assert!(buf.has_remaining());
+        self.remaining += buf.remaining();
         self.bufs.push_back(buf);
     }
 
@@ -34,29 +39,26 @@ impl<T: Buf> BufList<T> {
 
 impl BufList<Bytes> {
     pub fn take_first_chunk(&mut self) -> Option<Bytes> {
-        self.bufs.pop_front()
+        let chunk = self.bufs.pop_front()?;
+        self.remaining -= chunk.len();
+        Some(chunk)
     }
 
     pub fn take_chunk(&mut self, max_len: usize) -> Option<Bytes> {
-        let chunk = self
-            .bufs
-            .front_mut()
-            .map(|chunk| chunk.split_to(usize::min(max_len, chunk.remaining())));
-
-        if let Some(front) = self.bufs.front() {
-            if front.remaining() == 0 {
-                let _ = self.bufs.pop_front();
-            }
+        let front = self.bufs.front_mut()?;
+        let chunk = front.split_to(max_len.min(front.len()));
+        self.remaining -= chunk.len();
+        if front.is_empty() {
+            self.bufs.pop_front();
         }
-        chunk
+        Some(chunk)
     }
 
     pub fn push_bytes<T>(&mut self, buf: &mut T)
     where
         T: Buf,
     {
-        debug_assert!(buf.has_remaining());
-        self.bufs.push_back(buf.copy_to_bytes(buf.remaining()))
+        self.push(buf.copy_to_bytes(buf.remaining()));
     }
 }
 
@@ -72,7 +74,7 @@ impl<T: Buf> From<T> for BufList<T> {
 impl<T: Buf> Buf for BufList<T> {
     #[inline]
     fn remaining(&self) -> usize {
-        self.bufs.iter().map(|buf| buf.remaining()).sum()
+        self.remaining
     }
 
     #[inline]
@@ -82,19 +84,17 @@ impl<T: Buf> Buf for BufList<T> {
 
     #[inline]
     fn advance(&mut self, mut cnt: usize) {
+        assert!(cnt <= self.remaining);
         while cnt > 0 {
-            {
-                let front = &mut self.bufs[0];
-                let rem = front.remaining();
-                if rem > cnt {
-                    front.advance(cnt);
-                    return;
-                } else {
-                    front.advance(rem);
-                    cnt -= rem;
-                }
+            let front = &mut self.bufs[0];
+            let rem = front.remaining();
+            let consumed = cnt.min(rem);
+            front.advance(consumed);
+            self.remaining -= consumed;
+            cnt -= consumed;
+            if consumed == rem {
+                self.bufs.pop_front();
             }
-            self.bufs.pop_front();
         }
     }
 
@@ -169,6 +169,28 @@ impl<'a, B: Buf> Buf for Cursor<'a, B> {
 mod tests {
     use super::*;
     use bytes::Bytes;
+
+    #[test]
+    fn remaining_tracks_chunk_mutations() {
+        let mut buf = BufList::new();
+        assert_eq!(buf.remaining(), 0);
+
+        buf.push(Bytes::from_static(b"abc"));
+        assert_eq!(buf.remaining(), 3);
+        buf.push_bytes(&mut &b"def"[..]);
+        buf.push(Bytes::from_static(b"ghi"));
+        assert_eq!(buf.remaining(), 9);
+
+        assert_eq!(buf.take_chunk(1).unwrap().as_ref(), b"a");
+        assert_eq!(buf.remaining(), 8);
+        buf.advance(3);
+        assert_eq!(buf.remaining(), 5);
+        assert_eq!(buf.take_first_chunk().unwrap().as_ref(), b"ef");
+        assert_eq!(buf.remaining(), 3);
+        assert_eq!(buf.take_chunk(4).unwrap().as_ref(), b"ghi");
+        assert_eq!(buf.remaining(), 0);
+        assert!(buf.take_first_chunk().is_none());
+    }
 
     #[test]
     fn cursor_advance() {
