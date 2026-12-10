@@ -1,3 +1,18 @@
+### v0.0.9 (2026-12-10)
+* Add WebSocket and CONNECT-IP support for extended CONNECT
+* Expose stream-level 0-RTT detection with `RequestStream::is_0rtt()`
+* Add a `max_buffered_extension_streams()` configuration option
+* Expose the QPACK module as an unstable API
+* Map QUIC connection closure to a typed error and report remote `H3_NO_ERROR` on streams
+* Fix standard CONNECT requests on the client
+* Reject duplicate pseudo-headers and handle header map capacity errors
+* Reject frames that are too short, report truncated DATA frames as unexpected EOF, and limit bytes skipped for ignored frames
+* Apply backpressure and drain buffered DATA before polling the transport
+* Flush buffered DATA before the next write or when finishing a stream
+* Release request tracking when a request resolver ends early
+* Fix WebTransport session ID conversion
+* Reduce excess GREASE and cache the remaining byte count in `BufList`
+
 ### v0.0.8 (2025-05-06)
 * fix integer overflow when parsing qpack prefixed integers
 * introduce new user facing error types 
