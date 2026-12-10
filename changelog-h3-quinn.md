@@ -1,3 +1,12 @@
+### v0.0.12 (2026-12-10)
+* Support stream-level 0-RTT detection
+* Map QUIC connection closure to a typed error
+* Flush buffered data before the next write or when finishing a send stream
+* Allow checking `recv_id()` while a read is pending
+* Fix a panic when calling `stop_sending()` while a read is pending
+* Update to `h3` v0.0.9 and `h3-datagram` v0.0.3
+* Raise the minimum supported Rust version to 1.74
+
 ### v0.0.10 (2025-05-06)
 * use new h3 error types
 * use new datagram traits
