@@ -525,9 +525,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
     TEXT[!MUST,implementation,test]:    error of type H3_FRAME_ERROR.
     TEXT[!MUST]: In particular, redundant length
     TEXT[!MUST]:    encodings MUST be verified to be self-consistent; see Section 10.8.
-    TEXT[!MUST,implementation]:    When a stream terminates cleanly, if the last frame on the stream was
-    TEXT[!MUST,implementation]:    truncated, this MUST be treated as a connection error of type
-    TEXT[!MUST,implementation]:    H3_FRAME_ERROR.
+    TEXT[!MUST,implementation,test]:    When a stream terminates cleanly, if the last frame on the stream was
+    TEXT[!MUST,implementation,test]:    truncated, this MUST be treated as a connection error of type
+    TEXT[!MUST,implementation,test]:    H3_FRAME_ERROR.
 
   SECTION: [DATA](#section-7.2.1)
     TEXT[!MUST,implication]:    DATA frames MUST be associated with an HTTP request or response.
@@ -773,12 +773,12 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
     TEXT[todo]:    burden only when they are used unnecessarily or to excess.
     TEXT[todo]:    An endpoint that does not monitor such behavior exposes itself to a
     TEXT[todo]:    risk of denial-of-service attack.
-    TEXT[!SHOULD,todo]: Implementations SHOULD track the
-    TEXT[!SHOULD,todo]:    use of these features and set limits on their use.
-    TEXT[!MAY,todo]: An endpoint MAY
-    TEXT[!MAY,todo]:    treat activity that is suspicious as a connection error of type
-    TEXT[!MAY,todo]:    H3_EXCESSIVE_LOAD, but false positives will result in disrupting
-    TEXT[!MAY,todo]:    valid connections and requests.
+    TEXT[!SHOULD,implementation,test,todo]: Implementations SHOULD track the
+    TEXT[!SHOULD,implementation,test,todo]:    use of these features and set limits on their use.
+    TEXT[!MAY,implementation,todo]: An endpoint MAY
+    TEXT[!MAY,implementation,todo]:    treat activity that is suspicious as a connection error of type
+    TEXT[!MAY,implementation,todo]:    H3_EXCESSIVE_LOAD, but false positives will result in disrupting
+    TEXT[!MAY,implementation,todo]:    valid connections and requests.
 
   SECTION: [Limits on Field Section Size](#section-10.5.1)
     TEXT[todo]:    An endpoint can use the SETTINGS_MAX_FIELD_SECTION_SIZE
