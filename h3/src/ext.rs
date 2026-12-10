@@ -15,6 +15,8 @@ impl Protocol {
     pub const CONNECT_UDP: Protocol = Protocol(ProtocolInner::ConnectUdp);
     /// RFC 9484 protocol
     pub const CONNECT_IP: Protocol = Protocol(ProtocolInner::ConnectIp);
+    /// [CONNECT-Ethernet](https://datatracker.ietf.org/doc/html/draft-ietf-masque-connect-ethernet#section-4.4) protocol
+    pub const CONNECT_ETHERNET: Protocol = Protocol(ProtocolInner::ConnectEthernet);
     /// RFC 9220 (WebSocket) protocol
     pub const WEBSOCKET: Protocol = Protocol(ProtocolInner::WebSocket);
 
@@ -25,6 +27,7 @@ impl Protocol {
             ProtocolInner::WebTransport => "webtransport",
             ProtocolInner::ConnectUdp => "connect-udp",
             ProtocolInner::ConnectIp => "connect-ip",
+            ProtocolInner::ConnectEthernet => "connect-ethernet",
             ProtocolInner::WebSocket => "websocket",
         }
     }
@@ -35,6 +38,7 @@ enum ProtocolInner {
     WebTransport,
     ConnectUdp,
     ConnectIp,
+    ConnectEthernet,
     WebSocket,
 }
 
@@ -49,6 +53,7 @@ impl FromStr for Protocol {
             "webtransport" => Ok(Self(ProtocolInner::WebTransport)),
             "connect-udp" => Ok(Self(ProtocolInner::ConnectUdp)),
             "connect-ip" => Ok(Self(ProtocolInner::ConnectIp)),
+            "connect-ethernet" => Ok(Self(ProtocolInner::ConnectEthernet)),
             "websocket" => Ok(Self(ProtocolInner::WebSocket)),
             _ => Err(InvalidProtocol),
         }
