@@ -314,9 +314,29 @@ where
         let mut stream_stopped = None;
 
         loop {
+            let mut buf = self.stream.buf_mut();
+            if self.expected.is_none() && buf.remaining() >= 1 {
+                self.expected = Some(VarInt::encoded_size(buf.chunk()[0]));
+            }
+
+            if let Some(expected) = self.expected {
+                if buf.remaining() >= expected {
+                    let result = VarInt::decode(&mut buf).map_err(|_| {
+                        PollTypeError::InternalError(InternalConnectionError::new(
+                            Code::H3_INTERNAL_ERROR,
+                            "Unexpected end parsing varint".to_string(),
+                        ))
+                    })?;
+                    self.expected = None;
+
+                    return Poll::Ready(Ok((result, stream_stopped)));
+                }
+            }
+
             if stream_stopped.is_some() {
                 return Poll::Ready(Err(PollTypeError::EndOfStream));
             }
+
             //= https://www.rfc-editor.org/rfc/rfc9114#section-6.2
             //# A receiver MUST tolerate unidirectional streams being
             //# closed or reset prior to the reception of the unidirectional stream
@@ -337,28 +357,6 @@ where
                     Some(StreamEnd::Other)
                 }
             };
-
-            let mut buf = self.stream.buf_mut();
-            if self.expected.is_none() && buf.remaining() >= 1 {
-                self.expected = Some(VarInt::encoded_size(buf.chunk()[0]));
-            }
-
-            if let Some(expected) = self.expected {
-                if buf.remaining() < expected {
-                    continue;
-                }
-            } else {
-                continue;
-            }
-
-            let reult = VarInt::decode(&mut buf).map_err(|_| {
-                PollTypeError::InternalError(InternalConnectionError::new(
-                    Code::H3_INTERNAL_ERROR,
-                    "Unexpected end parsing varint".to_string(),
-                ))
-            })?;
-
-            return Poll::Ready(Ok((reult, stream_stopped)));
         }
     }
 
@@ -727,9 +725,73 @@ fn convert_to_std_io_error(error: StreamErrorIncoming) -> std::io::Error {
 
 #[cfg(test)]
 mod tests {
+    use std::{collections::VecDeque, task::Context};
+
+    use futures_util::task::noop_waker_ref;
+
     use crate::proto::coding::BufExt;
 
     use super::*;
+
+    #[derive(Default)]
+    struct FakeRecv {
+        chunks: VecDeque<Bytes>,
+    }
+
+    impl FakeRecv {
+        fn chunk(&mut self, buf: Bytes) -> &mut Self {
+            self.chunks.push_back(buf);
+            self
+        }
+    }
+
+    impl RecvStream for FakeRecv {
+        type Buf = Bytes;
+
+        fn poll_data(
+            &mut self,
+            _: &mut Context<'_>,
+        ) -> Poll<Result<Option<Self::Buf>, StreamErrorIncoming>> {
+            match self.chunks.pop_front() {
+                Some(chunk) => Poll::Ready(Ok(Some(chunk))),
+                None => Poll::Pending,
+            }
+        }
+
+        fn stop_sending(&mut self, _: u64) {
+            unimplemented!()
+        }
+
+        fn recv_id(&self) -> quic::StreamId {
+            unimplemented!()
+        }
+    }
+
+    #[test]
+    fn accept_recv_stream_uses_buffered_header_without_polling_more() {
+        let mut recv = FakeRecv::default();
+        recv.chunk(Bytes::from_static(&[0x01, 0x00]));
+        let mut stream = AcceptRecvStream::<_, Bytes>::new(recv);
+        let mut cx = Context::from_waker(noop_waker_ref());
+
+        assert!(matches!(stream.poll_type(&mut cx), Poll::Ready(Ok(()))));
+        assert_eq!(stream.ty, Some(StreamType::PUSH));
+        assert_eq!(stream.id, Some(VarInt(0)));
+    }
+
+    #[test]
+    fn accept_recv_stream_resets_expected_varint_size() {
+        let mut recv = FakeRecv::default();
+        recv.chunk(Bytes::from_static(&[0x01]))
+            .chunk(Bytes::from_static(&[0x40]))
+            .chunk(Bytes::from_static(&[0x00]));
+        let mut stream = AcceptRecvStream::<_, Bytes>::new(recv);
+        let mut cx = Context::from_waker(noop_waker_ref());
+
+        assert!(matches!(stream.poll_type(&mut cx), Poll::Ready(Ok(()))));
+        assert_eq!(stream.ty, Some(StreamType::PUSH));
+        assert_eq!(stream.id, Some(VarInt(0)));
+    }
 
     #[test]
     fn write_wt_uni_header() {
