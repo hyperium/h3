@@ -4,6 +4,8 @@ use super::BitWindow;
 pub enum Error {
     MissingBits(BitWindow),
     Unhandled(BitWindow, usize),
+    InvalidPadding(BitWindow),
+    Eos(BitWindow),
 }
 
 #[derive(Clone, Debug)]
@@ -55,6 +57,10 @@ impl HuffmanDecoder {
     }
 
     fn decode_next(&self, bit_pos: &mut BitWindow, input: &[u8]) -> Result<Option<u8>, Error> {
+        if self.table.is_empty() {
+            return Err(Error::Eos(bit_pos.clone()));
+        }
+
         bit_pos.forwards(self.lookup);
 
         let value = match self.fetch_value(bit_pos, input) {
@@ -303,11 +309,26 @@ impl<'a> Iterator for DecodeIter<'a> {
     type Item = Result<u8, Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        let mut start = self.bit_pos.clone();
+        start.forwards(0);
+
         match HPACK_STRING.decode_next(&mut self.bit_pos, self.content) {
             Ok(Some(x)) => Some(Ok(x)),
             Err(err) => Some(Err(err)),
-            Ok(None) => None,
+            Ok(None) => check_padding(start, self.content).err().map(Err),
         }
+    }
+}
+
+fn check_padding(start: BitWindow, input: &[u8]) -> Result<(), Error> {
+    let len = (input.len() as u32 * 8).saturating_sub(start.byte * 8 + start.bit);
+    match len {
+        0 => Ok(()),
+        1..=7 if read_bits(input, start.byte, start.bit, len) == Ok((1 << len) - 1) => Ok(()),
+        _ => Err(Error::InvalidPadding(BitWindow {
+            count: len,
+            ..start
+        })),
     }
 }
 
@@ -451,12 +472,12 @@ mod tests {
         120 => (0b111_1001 << 1) | /* padding */ 0b1; // 'x'
         121 => (0b111_1010 << 1) | /* padding */ 0b1; // 'y'
         122 => (0b111_1011 << 1) | /* padding */ 0b1; // 'z'
-        38 => 0b1111_1000, /* padding */ 0b1111_1111; // '&'
-        42 => 0b1111_1001, /* padding */ 0b1111_1111; // '*'
-        44 => 0b1111_1010, /* padding */ 0b1111_1111; // ','
-        59 => 0b1111_1011, /* padding */ 0b1111_1111;
-        88 => 0b1111_1100, /* padding */ 0b1111_1111; // 'X'
-        90 => 0b1111_1101, /* padding */ 0b1111_1111; // 'Z'
+        38 => 0b1111_1000; // '&'
+        42 => 0b1111_1001; // '*'
+        44 => 0b1111_1010; // ','
+        59 => 0b1111_1011;
+        88 => 0b1111_1100; // 'X'
+        90 => 0b1111_1101; // 'Z'
         33 => 0b1111_1110, (0b00 << 6) | /* padding */ 0b11_1111; // '!'
         34 => 0b1111_1110, (0b01 << 6) | /* padding */ 0b11_1111; // '"'
         40 => 0b1111_1110, (0b10 << 6) | /* padding */ 0b11_1111; // '('
@@ -557,18 +578,18 @@ mod tests {
         197 => 0b1111_1111, 0b1111_1111, (0b111_0010 << 1) | /* padding */ 0b1;
         231 => 0b1111_1111, 0b1111_1111, (0b111_0011 << 1) | /* padding */ 0b1;
         239 => 0b1111_1111, 0b1111_1111, (0b111_0100 << 1) | /* padding */ 0b1;
-        9 => 0b1111_1111, 0b1111_1111, 0b1110_1010, /* padding */ 0b1111_1111;
-        142 => 0b1111_1111, 0b1111_1111, 0b1110_1011, /* padding */ 0b1111_1111;
-        144 => 0b1111_1111, 0b1111_1111, 0b1110_1100, /* padding */ 0b1111_1111;
-        145 => 0b1111_1111, 0b1111_1111, 0b1110_1101, /* padding */ 0b1111_1111;
-        148 => 0b1111_1111, 0b1111_1111, 0b1110_1110, /* padding */ 0b1111_1111;
-        159 => 0b1111_1111, 0b1111_1111, 0b1110_1111, /* padding */ 0b1111_1111;
-        171 => 0b1111_1111, 0b1111_1111, 0b1111_0000, /* padding */ 0b1111_1111;
-        206 => 0b1111_1111, 0b1111_1111, 0b1111_0001, /* padding */ 0b1111_1111;
-        215 => 0b1111_1111, 0b1111_1111, 0b1111_0010, /* padding */ 0b1111_1111;
-        225 => 0b1111_1111, 0b1111_1111, 0b1111_0011, /* padding */ 0b1111_1111;
-        236 => 0b1111_1111, 0b1111_1111, 0b1111_0100, /* padding */ 0b1111_1111;
-        237 => 0b1111_1111, 0b1111_1111, 0b1111_0101, /* padding */ 0b1111_1111;
+        9 => 0b1111_1111, 0b1111_1111, 0b1110_1010;
+        142 => 0b1111_1111, 0b1111_1111, 0b1110_1011;
+        144 => 0b1111_1111, 0b1111_1111, 0b1110_1100;
+        145 => 0b1111_1111, 0b1111_1111, 0b1110_1101;
+        148 => 0b1111_1111, 0b1111_1111, 0b1110_1110;
+        159 => 0b1111_1111, 0b1111_1111, 0b1110_1111;
+        171 => 0b1111_1111, 0b1111_1111, 0b1111_0000;
+        206 => 0b1111_1111, 0b1111_1111, 0b1111_0001;
+        215 => 0b1111_1111, 0b1111_1111, 0b1111_0010;
+        225 => 0b1111_1111, 0b1111_1111, 0b1111_0011;
+        236 => 0b1111_1111, 0b1111_1111, 0b1111_0100;
+        237 => 0b1111_1111, 0b1111_1111, 0b1111_0101;
         199 => 0b1111_1111, 0b1111_1111, 0b1111_0110, (0b0 << 7) | /* padding */ 0b111_1111;
         207 => 0b1111_1111, 0b1111_1111, 0b1111_0110, (0b1 << 7) | /* padding */ 0b111_1111;
         234 => 0b1111_1111, 0b1111_1111, 0b1111_0111, (0b0 << 7) | /* padding */ 0b111_1111;
@@ -1711,15 +1732,103 @@ mod tests {
             0b1111_1111,
             0b1111_1111,
             0b1111_1011,
-            (0b10 << 6)
-                // 256 eof |11111111|11111111|11111111|111111
-                + 0b11_1111,
-            0b1111_1111,
-            0b1111_1111,
-            0b1111_1111,
+            (0b10 << 6) + 0b11_1111,
         ];
         let expected = (0u8..=255).collect();
         let res: Result<Vec<_>, Error> = bytes.hpack_decode().collect();
         assert_eq!(res, Ok(expected));
+    }
+
+    fn decode_bytes(bytes: &[u8]) -> Result<Vec<u8>, Error> {
+        bytes.to_vec().hpack_decode().collect()
+    }
+
+    #[test]
+    fn test_decode_rfc7541_appendix_c() {
+        let cases: &[(&[u8], &str)] = &[
+            (
+                &[
+                    0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff,
+                ],
+                "www.example.com",
+            ),
+            (&[0xa8, 0xeb, 0x10, 0x64, 0x9c, 0xbf], "no-cache"),
+            (
+                &[0x25, 0xa8, 0x49, 0xe9, 0x5b, 0xa9, 0x7d, 0x7f],
+                "custom-key",
+            ),
+            (
+                &[0x25, 0xa8, 0x49, 0xe9, 0x5b, 0xb8, 0xe8, 0xb4, 0xbf],
+                "custom-value",
+            ),
+            (&[0x64, 0x02], "302"),
+            (&[0xae, 0xc3, 0x77, 0x1a, 0x4b], "private"),
+            (
+                &[
+                    0xd0, 0x7a, 0xbe, 0x94, 0x10, 0x54, 0xd4, 0x44, 0xa8, 0x20, 0x05, 0x95, 0x04,
+                    0x0b, 0x81, 0x66, 0xe0, 0x82, 0xa6, 0x2d, 0x1b, 0xff,
+                ],
+                "Mon, 21 Oct 2013 20:13:21 GMT",
+            ),
+            (
+                &[
+                    0x9d, 0x29, 0xad, 0x17, 0x18, 0x63, 0xc7, 0x8f, 0x0b, 0x97, 0xc8, 0xe9, 0xae,
+                    0x82, 0xae, 0x43, 0xd3,
+                ],
+                "https://www.example.com",
+            ),
+            (&[0x64, 0x0e, 0xff], "307"),
+            (
+                &[
+                    0xd0, 0x7a, 0xbe, 0x94, 0x10, 0x54, 0xd4, 0x44, 0xa8, 0x20, 0x05, 0x95, 0x04,
+                    0x0b, 0x81, 0x66, 0xe0, 0x84, 0xa6, 0x2d, 0x1b, 0xff,
+                ],
+                "Mon, 21 Oct 2013 20:13:22 GMT",
+            ),
+            (&[0x9b, 0xd9, 0xab], "gzip"),
+            (
+                &[
+                    0x94, 0xe7, 0x82, 0x1d, 0xd7, 0xf2, 0xe6, 0xc7, 0xb3, 0x35, 0xdf, 0xdf, 0xcd,
+                    0x5b, 0x39, 0x60, 0xd5, 0xaf, 0x27, 0x08, 0x7f, 0x36, 0x72, 0xc1, 0xab, 0x27,
+                    0x0f, 0xb5, 0x29, 0x1f, 0x95, 0x87, 0x31, 0x60, 0x65, 0xc0, 0x03, 0xed, 0x4e,
+                    0xe5, 0xb1, 0x06, 0x3d, 0x50, 0x07,
+                ],
+                "foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1",
+            ),
+        ];
+        for (encoded, decoded) in cases {
+            assert_eq!(decode_bytes(encoded), Ok(decoded.as_bytes().to_vec()));
+        }
+    }
+
+    #[test]
+    fn test_decode_valid_padding() {
+        assert_eq!(decode_bytes(&[]), Ok(vec![]));
+        assert_eq!(decode_bytes(&[0x1f]), Ok(b"a".to_vec()));
+        assert_eq!(
+            decode_bytes(&[0x18, 0xc6, 0x31, 0xff]),
+            Ok(b"aaaaa".to_vec())
+        );
+    }
+
+    #[test]
+    fn test_decode_padding_longer_than_7_bits() {
+        assert!(decode_bytes(&[0xff]).is_err());
+        assert!(decode_bytes(&[0x1f, 0xff]).is_err());
+        assert!(decode_bytes(&[0xff, 0xff, 0xff]).is_err());
+    }
+
+    #[test]
+    fn test_decode_padding_not_eos_prefix() {
+        assert!(decode_bytes(&[0x18]).is_err());
+        assert!(decode_bytes(&[0x1a, 0x8a]).is_err());
+        assert!(decode_bytes(&[0x18, 0xef]).is_err());
+    }
+
+    #[test]
+    fn test_decode_eos() {
+        assert!(decode_bytes(&[0xff, 0xff, 0xff, 0xff]).is_err());
+        assert!(decode_bytes(&[0x1f, 0xff, 0xff, 0xff, 0xff]).is_err());
+        assert!(decode_bytes(&[0xff, 0xff, 0xff, 0xfc, 0x7f]).is_err());
     }
 }
