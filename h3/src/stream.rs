@@ -684,7 +684,7 @@ where
         mut buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let p = &mut *self;
-        p.poll_send(cx, &mut buf).map_err(convert_to_std_io_error)
+        p.poll_send(cx, &mut buf).map_err(convert_write_error)
     }
 
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -693,7 +693,7 @@ where
 
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         let p = &mut *self;
-        p.poll_finish(cx).map_err(convert_to_std_io_error)
+        p.poll_finish(cx).map_err(convert_write_error)
     }
 }
 
@@ -708,7 +708,7 @@ where
         mut buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let p = &mut *self;
-        p.poll_send(cx, &mut buf).map_err(convert_to_std_io_error)
+        p.poll_send(cx, &mut buf).map_err(convert_write_error)
     }
 
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -717,8 +717,26 @@ where
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         let p = &mut *self;
-        p.poll_finish(cx).map_err(convert_to_std_io_error)
+        p.poll_finish(cx).map_err(convert_write_error)
     }
+}
+
+fn convert_write_error(error: StreamErrorIncoming) -> std::io::Error {
+    use std::io::ErrorKind;
+
+    let kind = match &error {
+        StreamErrorIncoming::StreamTerminated { .. } => ErrorKind::BrokenPipe,
+        StreamErrorIncoming::ConnectionErrorIncoming {
+            connection_error: ConnectionErrorIncoming::Timeout,
+        } => ErrorKind::TimedOut,
+        StreamErrorIncoming::ConnectionErrorIncoming {
+            connection_error:
+                ConnectionErrorIncoming::ConnectionClosed { .. }
+                | ConnectionErrorIncoming::ApplicationClose { .. },
+        } => ErrorKind::ConnectionAborted,
+        _ => ErrorKind::Other,
+    };
+    std::io::Error::new(kind, error)
 }
 
 fn convert_to_std_io_error(error: StreamErrorIncoming) -> std::io::Error {
@@ -730,6 +748,40 @@ mod tests {
     use crate::proto::coding::BufExt;
 
     use super::*;
+
+    #[test]
+    fn write_errors_keep_stream_details() {
+        use std::io::ErrorKind;
+
+        let err = convert_write_error(StreamErrorIncoming::StreamTerminated { error_code: 42 });
+        assert_eq!(err.kind(), ErrorKind::BrokenPipe);
+        assert!(matches!(
+            err.get_ref().unwrap().downcast_ref::<StreamErrorIncoming>(),
+            Some(StreamErrorIncoming::StreamTerminated { error_code: 42 })
+        ));
+
+        for (connection_error, kind) in [
+            (ConnectionErrorIncoming::Timeout, ErrorKind::TimedOut),
+            (
+                ConnectionErrorIncoming::ApplicationClose { error_code: 0 },
+                ErrorKind::ConnectionAborted,
+            ),
+            (
+                ConnectionErrorIncoming::ConnectionClosed { error_code: 1 },
+                ErrorKind::ConnectionAborted,
+            ),
+            (
+                ConnectionErrorIncoming::InternalError("internal".into()),
+                ErrorKind::Other,
+            ),
+        ] {
+            let err = convert_write_error(StreamErrorIncoming::ConnectionErrorIncoming {
+                connection_error,
+            });
+            assert_eq!(err.kind(), kind);
+            assert!(err.get_ref().unwrap().is::<StreamErrorIncoming>());
+        }
+    }
 
     #[test]
     fn write_wt_uni_header() {

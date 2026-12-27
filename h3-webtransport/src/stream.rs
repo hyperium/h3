@@ -1,3 +1,25 @@
+//! WebTransport streams
+//!
+//! Tokio and futures `AsyncWrite` report a peer stopping this stream as
+//! [`BrokenPipe`](std::io::ErrorKind::BrokenPipe), a connection timeout as
+//! [`TimedOut`](std::io::ErrorKind::TimedOut), and an explicit connection
+//! close as [`ConnectionAborted`](std::io::ErrorKind::ConnectionAborted).
+//! Other transport failures retain [`Other`](std::io::ErrorKind::Other).
+//! Use the QUIC traits for typed errors, or recover the original error
+//! (including the peer's code) from an I/O error as follows.
+//!
+//! ```
+//! # fn classify(err: &std::io::Error) {
+//! use h3::quic::StreamErrorIncoming;
+//!
+//! if let Some(StreamErrorIncoming::StreamTerminated { error_code }) =
+//!     err.get_ref().and_then(|e| e.downcast_ref::<StreamErrorIncoming>())
+//! {
+//!     println!("peer stopped the stream with code {error_code}");
+//! }
+//! # }
+//! ```
+
 use std::task::Poll;
 
 use bytes::{Buf, Bytes};
