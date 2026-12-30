@@ -148,6 +148,10 @@ pub struct Server {
 
 impl Server {
     pub async fn next(&mut self) -> impl quic::Connection<Bytes> {
+        self.next_quinn().await
+    }
+
+    async fn next_quinn(&mut self) -> Connection {
         Connection::new(self.endpoint.accept().await.unwrap().await.unwrap())
     }
 }

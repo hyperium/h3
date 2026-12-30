@@ -325,6 +325,15 @@ impl<B: Buf> quic::RecvStream for BidiStream<B> {
     }
 }
 
+impl<B: Buf> quic::RecvStreamReset for BidiStream<B> {
+    fn poll_received_reset(
+        &mut self,
+        cx: &mut task::Context<'_>,
+    ) -> Poll<Result<Option<u64>, StreamErrorIncoming>> {
+        self.recv.poll_received_reset(cx)
+    }
+}
+
 impl<B> quic::SendStream<B> for BidiStream<B>
 where
     B: Buf,
@@ -376,11 +385,17 @@ where
 /// Implements a [`quic::RecvStream`] backed by a [`quinn::RecvStream`].
 pub struct RecvStream {
     stream: quinn::RecvStream,
+    // Quinn releases the stream state when received_reset observes a reset.
+    // Retain the code for subsequent waits and reads.
+    reset: Option<VarInt>,
 }
 
 impl RecvStream {
     fn new(stream: quinn::RecvStream) -> Self {
-        Self { stream }
+        Self {
+            stream,
+            reset: None,
+        }
     }
 }
 
@@ -392,6 +407,11 @@ impl quic::RecvStream for RecvStream {
         &mut self,
         cx: &mut task::Context<'_>,
     ) -> Poll<Result<Option<Self::Buf>, StreamErrorIncoming>> {
+        if let Some(code) = self.reset {
+            return Poll::Ready(Err(StreamErrorIncoming::StreamTerminated {
+                error_code: code.into_inner(),
+            }));
+        }
         // Quinn's read_chunk is cancel-safe. Borrow the stream for just this
         // poll so stop_sending can still reach it when the read is pending.
         let read = self.stream.read_chunk(usize::MAX, true);
@@ -412,6 +432,20 @@ impl quic::RecvStream for RecvStream {
         u64::from(self.stream.id())
             .try_into()
             .expect("invalid stream id")
+    }
+}
+
+impl quic::RecvStreamReset for RecvStream {
+    fn poll_received_reset(
+        &mut self,
+        cx: &mut task::Context<'_>,
+    ) -> Poll<Result<Option<u64>, StreamErrorIncoming>> {
+        if self.reset.is_none() {
+            let reset = self.stream.received_reset();
+            self.reset = ready!(std::pin::pin!(reset).poll(cx))
+                .map_err(|err| convert_read_error_to_stream_error(err.into()))?;
+        }
+        Poll::Ready(Ok(self.reset.map(VarInt::into_inner)))
     }
 }
 

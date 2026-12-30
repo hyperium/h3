@@ -234,6 +234,20 @@ pub trait RecvStream {
     fn recv_id(&self) -> StreamId;
 }
 
+/// Optional support for detecting a peer reset without reading stream data.
+pub trait RecvStreamReset: RecvStream {
+    /// Poll for a RESET_STREAM and return its application error code, or
+    /// `None` if the receive side closed without a reset.
+    ///
+    /// A pending poll must register the caller for wakeup on reset without
+    /// consuming data. It may replace a previous read's waker. Dropping the
+    /// wait and resuming reads must leave the body intact.
+    fn poll_received_reset(
+        &mut self,
+        cx: &mut task::Context<'_>,
+    ) -> Poll<Result<Option<u64>, StreamErrorIncoming>>;
+}
+
 /// Optional trait to allow "splitting" a bidirectional stream into two sides.
 pub trait BidiStream<B: Buf>: SendStream<B> + RecvStream {
     /// The type for the send half.
