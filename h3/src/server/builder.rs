@@ -106,7 +106,7 @@ impl Builder {
     ///
     /// **Server**:
     /// Supporting for webtransport also requires setting `enable_extended_connect` `enable_datagram`
-    /// and `max_webtransport_sessions`.
+    /// and [`advertise_max_webtransport_sessions`](Self::advertise_max_webtransport_sessions).
     ///
     /// Also configure [`max_buffered_extension_streams`](Self::max_buffered_extension_streams)
     /// to bound streams awaiting a session. The default buffer limit is effectively unlimited.
@@ -122,8 +122,23 @@ impl Builder {
         self
     }
 
-    /// Limits the maximum number of WebTransport sessions
+    /// Advertises a WebTransport session limit without enforcing it locally.
+    ///
+    /// Alias for [`Self::advertise_max_webtransport_sessions`].
     pub fn max_webtransport_sessions(&mut self, value: u64) -> &mut Self {
+        self.advertise_max_webtransport_sessions(value)
+    }
+
+    /// Advertises the maximum number of concurrent WebTransport sessions to the
+    /// peer in HTTP/3 SETTINGS. Defaults to zero.
+    ///
+    /// h3 delivers extended CONNECT requests to the application even when the
+    /// peer exceeds this value. To enforce it, track active sessions per
+    /// connection and reject excess requests before sending a successful
+    /// CONNECT response. Release each slot when its session ends.
+    ///
+    /// See [`Connection::advertised_max_webtransport_sessions`].
+    pub fn advertise_max_webtransport_sessions(&mut self, value: u64) -> &mut Self {
         self.config.settings.max_webtransport_sessions = value;
         self
     }

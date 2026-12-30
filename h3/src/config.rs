@@ -42,7 +42,7 @@ pub struct Settings {
     pub(crate) enable_extended_connect: bool,
     /// Enable HTTP Datagrams, see https://datatracker.ietf.org/doc/rfc9297/ for details
     pub(crate) enable_datagram: bool,
-    /// The maximum number of concurrent streams that can be opened by the peer.
+    /// Advertised maximum number of concurrent WebTransport sessions.
     pub(crate) max_webtransport_sessions: u64,
 }
 
