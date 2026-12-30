@@ -270,6 +270,7 @@ async fn settings_exchange_client() {
         let settings_change = async {
             for _ in 0..10 {
                 if client.settings().max_field_section_size == 12 {
+                    assert_eq!(client.settings().max_webtransport_sessions, 3);
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(2)).await;
@@ -292,9 +293,11 @@ async fn settings_exchange_client() {
         let conn = server.next().await;
         let mut incoming = server::builder()
             .max_field_section_size(12)
+            .advertise_max_webtransport_sessions(3)
             .build(conn)
             .await
             .unwrap();
+        assert_eq!(incoming.advertised_max_webtransport_sessions(), 3);
         incoming.accept().await.unwrap()
     };
 

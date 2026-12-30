@@ -119,6 +119,14 @@ where
     C: quic::Connection<B>,
     B: Buf,
 {
+    /// Returns the local WebTransport session limit advertised to the peer.
+    ///
+    /// The application is responsible for enforcing this limit when accepting
+    /// WebTransport sessions. See [`super::Builder::advertise_max_webtransport_sessions`].
+    pub fn advertised_max_webtransport_sessions(&self) -> u64 {
+        self.inner.config.settings.max_webtransport_sessions
+    }
+
     /// Accept an incoming request.
     ///
     /// This method returns a [`RequestResolver`] which can be used to read the request and send the response.
