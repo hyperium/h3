@@ -87,6 +87,75 @@ async fn get() {
 }
 
 #[tokio::test]
+async fn received_reset_while_request_body_is_paused() {
+    let mut pair = Pair::default();
+    let mut server = pair.server();
+    let (client, server) = tokio::join!(pair.client(), server.next_quinn());
+    let (_driver, mut client) = client::new(client).await.unwrap();
+    let mut server = server::Connection::<_, Bytes>::new(server).await.unwrap();
+    let mut request = client
+        .send_request(Request::post("https://localhost/").body(()).unwrap())
+        .await
+        .unwrap();
+    let (_, stream) = get_stream_blocking(&mut server).await.unwrap();
+    let (_send, mut recv) = stream.split();
+
+    // Cancel a pending body read, then wait only for reset while the
+    // application has no capacity for further body data.
+    assert!(futures::poll!(pin!(recv.recv_data())).is_pending());
+    let code = Code::H3_REQUEST_CANCELLED;
+    {
+        let mut reset = pin!(recv.received_reset());
+        assert!(futures::poll!(&mut reset).is_pending());
+        request
+            .send_data(Bytes::from_static(b"queued"))
+            .await
+            .unwrap();
+        request.stop_stream(code);
+        let result = tokio::time::timeout(Duration::from_secs(3), reset)
+            .await
+            .expect("reset should wake the receiver without another body read");
+        assert_eq!(result.unwrap(), Some(code));
+    }
+    // Observing the reset must preserve its code for later waits and reads.
+    assert_eq!(recv.received_reset().await.unwrap(), Some(code));
+    assert_matches!(
+        recv.recv_data().await.map(|_| ()),
+        Err(StreamError::RemoteTerminate {
+            code: Code::H3_REQUEST_CANCELLED,
+            ..
+        })
+    );
+}
+
+#[tokio::test]
+async fn received_reset_can_be_cancelled_to_resume_body_reads() {
+    let mut pair = Pair::default();
+    let mut server = pair.server();
+    let (client, server) = tokio::join!(pair.client(), server.next_quinn());
+    let (_driver, mut client) = client::new(client).await.unwrap();
+    let mut server = server::Connection::<_, Bytes>::new(server).await.unwrap();
+    let mut request = client
+        .send_request(Request::post("https://localhost/").body(()).unwrap())
+        .await
+        .unwrap();
+    request
+        .send_data(Bytes::from_static(b"queued"))
+        .await
+        .unwrap();
+    let (_, mut stream) = get_stream_blocking(&mut server).await.unwrap();
+
+    assert!(futures::poll!(pin!(stream.received_reset())).is_pending());
+    request.finish().await.unwrap();
+    assert_eq!(
+        stream.recv_data().await.unwrap().unwrap().chunk(),
+        b"queued"
+    );
+    assert!(stream.recv_data().await.unwrap().is_none());
+    assert_eq!(stream.received_reset().await.unwrap(), None);
+}
+
+#[tokio::test]
 async fn get_with_trailers_unknown_content_type() {
     init_tracing();
     let mut pair = Pair::default();

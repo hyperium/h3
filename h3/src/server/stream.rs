@@ -84,6 +84,40 @@ where
         self.inner.poll_recv_data(cx)
     }
 
+    /// Wait for the client to reset this request without reading the body.
+    ///
+    /// Returns the peer's application error code on reset, or `None` if the
+    /// receive side closed without a reset. A normal finish may require reading
+    /// the remaining body first.
+    ///
+    /// While body delivery is paused, select this future against the wait for
+    /// application capacity. Cancelling it leaves unread data available to
+    /// [`Self::recv_data`]. It uses the same mutable receive half as a read.
+    pub async fn received_reset(&mut self) -> Result<Option<Code>, StreamError>
+    where
+        S: quic::RecvStreamReset,
+    {
+        future::poll_fn(|cx| self.poll_received_reset(cx)).await
+    }
+
+    /// Poll for a peer reset without reading request data. See [`Self::received_reset`].
+    pub fn poll_received_reset(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<Code>, StreamError>>
+    where
+        S: quic::RecvStreamReset,
+    {
+        use quic::RecvStreamReset;
+
+        self.inner
+            .stream
+            .stream
+            .poll_received_reset(cx)
+            .map_ok(|code| code.map(Code::from))
+            .map_err(|err| self.handle_quic_stream_error(err))
+    }
+
     /// Receive an optional set of trailers for the request
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     pub async fn recv_trailers(&mut self) -> Result<Option<HeaderMap>, StreamError> {
