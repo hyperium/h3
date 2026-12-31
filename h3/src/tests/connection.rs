@@ -1134,3 +1134,50 @@ async fn check_buffered_extension_stream_limit(limit: usize) {
     .await
     .expect("extension stream limit test timed out");
 }
+
+#[tokio::test]
+async fn stop_sending_while_read_pending() {
+    check_stop_sending_while_read_pending(false).await;
+}
+
+#[tokio::test]
+async fn stop_sending_while_read_pending_then_drop() {
+    check_stop_sending_while_read_pending(true).await;
+}
+
+async fn check_stop_sending_while_read_pending(drop_receiver: bool) {
+    use crate::quic::{Connection, RecvStream};
+
+    let mut pair = Pair::default();
+    let mut server = pair.server();
+    let (client, mut conn) = tokio::join!(pair.client_inner(), server.next());
+    let mut send = client.open_uni().await.unwrap();
+    send.write_all(b"x").await.unwrap();
+
+    let mut recv = future::poll_fn(|cx| conn.poll_accept_recv(cx))
+        .await
+        .unwrap();
+    let data = future::poll_fn(|cx| recv.poll_data(cx))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(data.chunk(), b"x");
+
+    // Leave the send half open and idle. No more reads will drive cancellation.
+    future::poll_fn(|cx| {
+        assert!(recv.poll_data(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    recv.stop_sending(42);
+    if drop_receiver {
+        // Dropping immediately must preserve the requested code instead of Quinn's default 0.
+        drop(recv);
+    }
+
+    let stopped = tokio::time::timeout(Duration::from_secs(3), send.stopped())
+        .await
+        .expect("STOP_SENDING should not wait for another read")
+        .unwrap();
+    assert_eq!(stopped, Some(42u32.into()));
+}
