@@ -1137,6 +1137,15 @@ async fn check_buffered_extension_stream_limit(limit: usize) {
 
 #[tokio::test]
 async fn stop_sending_while_read_pending() {
+    check_stop_sending_while_read_pending(false).await;
+}
+
+#[tokio::test]
+async fn stop_sending_while_read_pending_then_drop() {
+    check_stop_sending_while_read_pending(true).await;
+}
+
+async fn check_stop_sending_while_read_pending(drop_receiver: bool) {
     use crate::quic::{Connection, RecvStream};
 
     let mut pair = Pair::default();
@@ -1161,6 +1170,11 @@ async fn stop_sending_while_read_pending() {
     })
     .await;
     recv.stop_sending(42);
+    if drop_receiver {
+        // Dropping immediately must preserve the requested code instead of Quinn's default 0.
+        drop(recv);
+    }
+
     let stopped = tokio::time::timeout(Duration::from_secs(3), send.stopped())
         .await
         .expect("STOP_SENDING should not wait for another read")
