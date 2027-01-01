@@ -143,8 +143,9 @@ where
 
     fn create_resolver_internal(
         &mut self,
-        stream: FrameStream<C::BidiStream, B>,
+        mut stream: FrameStream<C::BidiStream, B>,
     ) -> RequestResolver<C, B> {
+        stream.set_shared(self.inner.shared.clone());
         let send_grease_frame = self.inner.send_grease_frame;
         // send the grease frame only once per connection
         self.inner.send_grease_frame = false;
