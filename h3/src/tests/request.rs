@@ -4,6 +4,7 @@ use assert_matches::assert_matches;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures_util::future;
 use http::{request, HeaderMap, Request, Response, StatusCode};
+use tokio::sync::oneshot;
 
 use crate::{
     client,
@@ -1548,8 +1549,15 @@ where
     if let Err(err) = client_result_stream {
         // we have no influence wether the quinn returns the connection error to the stream api
         // but if it returns an error it needs to be the expected one
-        assert_matches!(err, quinn::ReadError::ConnectionLost(quinn::ConnectionError::ApplicationClosed(code))
-            if code.error_code.into_inner() == expected_error_code.expect("If this is a error an error was expected").value());
+        match err {
+            quinn::ReadError::Reset(code)
+                if expected_error_code.is_none()
+                    && code.into_inner() == Code::H3_REQUEST_CANCELLED.value() => {}
+            err => {
+                assert_matches!(err, quinn::ReadError::ConnectionLost(quinn::ConnectionError::ApplicationClosed(code))
+                if code.error_code.into_inner() == expected_error_code.expect("If this is a error an error was expected").value())
+            }
+        }
     }
 
     if let Some(expected_error_code) = expected_error_code {
@@ -1658,6 +1666,141 @@ async fn finish_after_cancelled_send_data_keeps_connection_open() {
             ConnectionError::Remote(ConnectionErrorIncoming::ApplicationClose{error_code: code, ..})
             if code == Code::H3_NO_ERROR.value()
         );
+    };
+
+    tokio::join!(server_fut, client_fut);
+}
+
+#[tokio::test]
+async fn dropped_client_request_stream_cancels_request() {
+    init_tracing();
+    let mut pair = Pair::default();
+    let mut server = pair.server();
+    let (request_ready_tx, request_ready_rx) = oneshot::channel();
+    let (server_done_tx, server_done_rx) = oneshot::channel();
+
+    let client_fut = async {
+        let (mut driver, mut client) = client::new(pair.client().await).await.expect("client init");
+
+        let drive_fut = async {
+            let _ = future::poll_fn(|cx| driver.poll_close(cx)).await;
+        };
+
+        let req_fut = async move {
+            let request_stream = client
+                .send_request(Request::post("http://localhost/drop").body(()).unwrap())
+                .await
+                .expect("request");
+
+            let _ = request_ready_rx.await;
+            drop(request_stream);
+
+            let _ = server_done_rx.await;
+        };
+
+        tokio::join!(drive_fut, req_fut);
+    };
+
+    let server_fut = async {
+        let conn = server.next().await;
+        let mut incoming = server::Connection::new(conn).await.unwrap();
+
+        let (_request, mut stream) = incoming
+            .accept()
+            .await
+            .unwrap()
+            .unwrap()
+            .resolve_request()
+            .await
+            .unwrap();
+
+        let _ = request_ready_tx.send(());
+
+        let err = stream.recv_data().await.err().expect("cancelled request");
+        assert_matches!(
+            err,
+            StreamError::RemoteTerminate { code } if code == Code::H3_REQUEST_CANCELLED
+        );
+
+        let _ = server_done_tx.send(());
+        drop(stream);
+        drop(incoming);
+        server.endpoint.wait_idle().await;
+    };
+
+    tokio::join!(server_fut, client_fut);
+}
+
+#[tokio::test]
+async fn dropped_server_request_stream_stops_unread_body() {
+    init_tracing();
+    let mut pair = Pair::default();
+    let mut server = pair.server();
+
+    let client_fut = async {
+        let (mut driver, mut client) = client::new(pair.client().await).await.expect("client init");
+
+        let drive_fut = async {
+            let _ = future::poll_fn(|cx| driver.poll_close(cx)).await;
+        };
+
+        let req_fut = async move {
+            let mut request_stream = client
+                .send_request(Request::post("http://localhost/unread").body(()).unwrap())
+                .await
+                .expect("request");
+
+            let response = request_stream.recv_response().await.expect("response");
+            assert_eq!(response.status(), StatusCode::OK);
+
+            let mut err = None;
+            for _ in 0..100 {
+                if let Err(e) = request_stream.send_data(Bytes::from_static(b"body")).await {
+                    err = Some(e);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+
+            assert_matches!(
+                err.as_ref().unwrap(),
+                StreamError::RemoteTerminate { code } if *code == Code::H3_NO_ERROR
+            );
+
+            let _ = request_stream.finish().await;
+        };
+
+        tokio::join!(drive_fut, req_fut);
+    };
+
+    let server_fut = async {
+        let conn = server.next().await;
+        let mut incoming = server::Connection::new(conn).await.unwrap();
+
+        let (_request, mut stream) = incoming
+            .accept()
+            .await
+            .unwrap()
+            .unwrap()
+            .resolve_request()
+            .await
+            .unwrap();
+
+        stream
+            .send_response(
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .body(())
+                    .expect("build response"),
+            )
+            .await
+            .expect("send_response");
+        stream.finish().await.expect("finish");
+        drop(stream);
+
+        let _ = incoming.accept().await;
+        drop(incoming);
+        server.endpoint.wait_idle().await;
     };
 
     tokio::join!(server_fut, client_fut);

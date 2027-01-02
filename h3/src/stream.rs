@@ -435,6 +435,10 @@ impl<S, B> std::fmt::Debug for BufRecvStream<S, B> {
 }
 
 impl<S, B> BufRecvStream<S, B> {
+    pub(crate) fn inner_mut(&mut self) -> &mut S {
+        &mut self.stream
+    }
+
     pub fn new(stream: S) -> Self {
         Self {
             buf: BufList::new(),
