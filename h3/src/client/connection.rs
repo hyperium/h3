@@ -214,14 +214,16 @@ where
             .await
             .map_err(|e| self.handle_quic_stream_error(e))?;
 
-        let request_stream = RequestStream {
-            inner: connection::RequestStream::new(
-                FrameStream::with_shared(BufRecvStream::new(stream), self.conn_state.clone()),
-                self.max_field_section_size,
-                self.conn_state.clone(),
-                self.send_grease_frame,
-            ),
-        };
+        let mut inner = connection::RequestStream::new(
+            FrameStream::with_shared(BufRecvStream::new(stream), self.conn_state.clone()),
+            self.max_field_section_size,
+            self.conn_state.clone(),
+            self.send_grease_frame,
+        );
+        inner.enable_send_cancel(Code::H3_REQUEST_CANCELLED);
+        inner.enable_recv_cancel(Code::H3_REQUEST_CANCELLED);
+
+        let request_stream = RequestStream { inner };
         // send the grease frame only once
         self.send_grease_frame = false;
         Ok(request_stream)

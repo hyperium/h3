@@ -804,13 +804,28 @@ where
     }
 }
 
+fn reset_stream<S: quic::SendStream<B>, B: Buf>(stream: &mut S, code: u64) {
+    stream.reset(code);
+}
+
+fn stop_stream<S: quic::RecvStream>(stream: &mut S, code: u64) {
+    stream.stop_sending(code);
+}
+
 #[allow(missing_docs)]
 pub struct RequestStream<S, B> {
-    pub(super) stream: FrameStream<S, B>,
+    pub(super) stream: Option<FrameStream<S, B>>,
     pub(super) trailers: Option<Bytes>,
     pub(super) conn_state: Arc<SharedState>,
     pub(super) max_field_section_size: u64,
     send_grease_frame: bool,
+    drop_send: Option<fn(&mut S, u64)>,
+    drop_recv: Option<fn(&mut S, u64)>,
+    drop_send_code: u64,
+    drop_recv_code: u64,
+    is_server: bool,
+    send_closed: bool,
+    recv_closed: bool,
 }
 
 impl<S, B> RequestStream<S, B> {
@@ -822,11 +837,71 @@ impl<S, B> RequestStream<S, B> {
         grease: bool,
     ) -> Self {
         Self {
-            stream,
+            stream: Some(stream),
             conn_state,
             max_field_section_size,
             trailers: None,
             send_grease_frame: grease,
+            drop_send: None,
+            drop_recv: None,
+            drop_send_code: 0,
+            drop_recv_code: 0,
+            is_server: false,
+            send_closed: false,
+            recv_closed: false,
+        }
+    }
+
+    pub(super) fn frame_stream(&mut self) -> &mut FrameStream<S, B> {
+        self.stream.as_mut().expect("request stream already split")
+    }
+
+    pub(super) fn frame_stream_ref(&self) -> &FrameStream<S, B> {
+        self.stream.as_ref().expect("request stream already split")
+    }
+
+    pub(crate) fn set_server(&mut self, is_server: bool) {
+        self.is_server = is_server;
+    }
+}
+
+impl<S, B> Drop for RequestStream<S, B> {
+    fn drop(&mut self) {
+        if self.conn_state.get_conn_error().is_some() {
+            return;
+        }
+
+        let send = if self.send_closed {
+            None
+        } else {
+            self.drop_send.map(|f| (f, self.drop_send_code))
+        };
+
+        let recv = if self.recv_closed {
+            None
+        } else {
+            self.drop_recv.map(|f| {
+                let code = if self.is_server && self.send_closed {
+                    Code::H3_NO_ERROR.value()
+                } else {
+                    self.drop_recv_code
+                };
+                (f, code)
+            })
+        };
+
+        let Some(stream) = self.stream.as_mut() else {
+            return;
+        };
+
+        let inner = stream.stream.inner_mut();
+
+        if let Some((reset, code)) = send {
+            reset(inner, code);
+        }
+
+        if let Some((stop, code)) = recv {
+            stop(inner, code);
         }
     }
 }
@@ -843,22 +918,32 @@ impl<S, B> RequestStream<S, B>
 where
     S: quic::RecvStream,
 {
+    pub(crate) fn enable_recv_cancel(&mut self, code: Code) {
+        self.drop_recv = Some(stop_stream::<S>);
+        self.drop_recv_code = code.value();
+    }
+
     /// Receive some of the request/response body.
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     pub fn poll_recv_data(
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Option<impl Buf>, StreamError>> {
-        if !self.stream.has_data() {
-            match ready!(self.stream.poll_next(cx)) {
+        if !self.frame_stream().has_data() {
+            match ready!(self.frame_stream().poll_next(cx)) {
                 Err(frame_stream_error) => {
+                    self.recv_closed = true;
                     return Poll::Ready(Err(
                         self.handle_frame_stream_error_on_request_stream(frame_stream_error)
-                    ))
+                    ));
                 }
-                Ok(None) => return Poll::Ready(Ok(None)),
+                Ok(None) => {
+                    self.recv_closed = true;
+                    return Poll::Ready(Ok(None));
+                }
                 Ok(Some(Frame::Headers(encoded))) => {
                     self.trailers = Some(encoded);
+                    self.recv_closed = true;
                     // Received trailers, no more data expected
                     return Poll::Ready(Ok(None));
                 }
@@ -887,6 +972,7 @@ where
                     //# of a MAX_PUSH_ID frame on any other stream MUST be treated as a
                     //# connection error of type H3_FRAME_UNEXPECTED.
 
+                    self.recv_closed = true;
                     return Poll::Ready(Err(self.handle_connection_error_on_stream(
                         InternalConnectionError::new(
                             Code::H3_FRAME_UNEXPECTED,
@@ -897,9 +983,14 @@ where
             };
         }
 
-        self.stream
+        let res = self
+            .frame_stream()
             .poll_data(cx)
-            .map_err(|error| self.handle_frame_stream_error_on_request_stream(error))
+            .map_err(|error| self.handle_frame_stream_error_on_request_stream(error));
+        if matches!(&res, Poll::Ready(Ok(None))) {
+            self.recv_closed = true;
+        }
+        res
     }
 
     /// Poll receive trailers.
@@ -911,13 +1002,17 @@ where
         let mut trailers = if let Some(encoded) = self.trailers.take() {
             encoded
         } else {
-            match ready!(self.stream.poll_next(cx)) {
+            match ready!(self.frame_stream().poll_next(cx)) {
                 Err(frame_stream_error) => {
+                    self.recv_closed = true;
                     return Poll::Ready(Err(
                         self.handle_frame_stream_error_on_request_stream(frame_stream_error)
-                    ))
+                    ));
                 }
-                Ok(None) => return Poll::Ready(Ok(None)),
+                Ok(None) => {
+                    self.recv_closed = true;
+                    return Poll::Ready(Ok(None));
+                }
                 Ok(Some(Frame::Headers(encoded))) => encoded,
                 Ok(Some(other_frame)) => {
                     //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1
@@ -942,6 +1037,7 @@ where
                     //# The MAX_PUSH_ID frame is always sent on the control stream.  Receipt
                     //# of a MAX_PUSH_ID frame on any other stream MUST be treated as a
                     //# connection error of type H3_FRAME_UNEXPECTED.
+                    self.recv_closed = true;
                     return Poll::Ready(Err(self.handle_connection_error_on_stream(
                         InternalConnectionError::new(
                             Code::H3_FRAME_UNEXPECTED,
@@ -952,20 +1048,22 @@ where
             }
         };
 
-        if !self.stream.is_eos() {
+        if !self.frame_stream().is_eos() {
             // Get the trailing frame. After trailers no known frame is allowed.
             // But there still can be unknown frames.
             //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1
             //# Receipt of an invalid sequence of frames MUST be treated as a
             //# connection error of type H3_FRAME_UNEXPECTED.
 
-            match self.stream.poll_next(cx) {
+            match self.frame_stream().poll_next(cx) {
                 Poll::Ready(Err(frame_stream_error)) => {
+                    self.recv_closed = true;
                     return Poll::Ready(Err(
                         self.handle_frame_stream_error_on_request_stream(frame_stream_error)
-                    ))
+                    ));
                 }
                 Poll::Ready(Ok(Some(trailing_frame))) => {
+                    self.recv_closed = true;
                     // Received a known frame after trailers -> fail.
                     return Poll::Ready(Err(self.handle_connection_error_on_stream(
                         InternalConnectionError::new(
@@ -1006,6 +1104,7 @@ where
                 }
             };
 
+        self.recv_closed = true;
         Poll::Ready(Ok(Some(
             Header::try_from(fields)
                 .map_err(|_e| {
@@ -1028,7 +1127,8 @@ where
     #[allow(missing_docs)]
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     pub fn stop_sending(&mut self, err_code: Code) {
-        self.stream.stop_sending(err_code);
+        self.recv_closed = true;
+        self.frame_stream().stop_sending(err_code);
     }
 }
 
@@ -1037,12 +1137,17 @@ where
     S: quic::SendStream<B>,
     B: Buf,
 {
+    pub(crate) fn enable_send_cancel(&mut self, code: Code) {
+        self.drop_send = Some(reset_stream::<S, B>);
+        self.drop_send_code = code.value();
+    }
+
     /// Send some data on the response body.
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     pub async fn send_data(&mut self, buf: B) -> Result<(), StreamError> {
         let frame = Frame::Data(buf);
 
-        stream::write(&mut self.stream, frame)
+        stream::write(self.frame_stream(), frame)
             .await
             .map_err(|e| self.handle_quic_stream_error(e))?;
         Ok(())
@@ -1083,7 +1188,7 @@ where
             });
         }
 
-        stream::write(&mut self.stream, Frame::Headers(block.freeze()))
+        stream::write(self.frame_stream(), Frame::Headers(block.freeze()))
             .await
             .map_err(|e| self.handle_quic_stream_error(e))?;
 
@@ -1093,7 +1198,8 @@ where
     /// Stops a stream with an error code
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     pub fn stop_stream(&mut self, code: Code) {
-        self.stream.reset(code.into());
+        self.send_closed = true;
+        self.frame_stream().reset(code.into());
     }
 
     #[allow(missing_docs)]
@@ -1107,15 +1213,19 @@ where
             //# values of N are reserved to exercise the requirement that unknown
             //# types be ignored (Section 9).  These frames have no semantics, and
             //# they MAY be sent on any stream where frames are allowed to be sent.
-            stream::write(&mut self.stream, Frame::Grease)
+            stream::write(self.frame_stream(), Frame::Grease)
                 .await
                 .map_err(|e| self.handle_quic_stream_error(e))?;
             self.send_grease_frame = false;
         }
 
-        future::poll_fn(|cx| self.stream.poll_finish(cx))
+        let res = future::poll_fn(|cx| self.frame_stream().poll_finish(cx))
             .await
-            .map_err(|e| self.handle_quic_stream_error(e))
+            .map_err(|e| self.handle_quic_stream_error(e));
+        if res.is_ok() {
+            self.send_closed = true;
+        }
+        res
     }
 }
 
@@ -1126,27 +1236,55 @@ where
 {
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     pub(crate) fn split(
-        self,
+        mut self,
     ) -> (
         RequestStream<S::SendStream, B>,
         RequestStream<S::RecvStream, B>,
     ) {
-        let (send, recv) = self.stream.split();
+        let send_cancel = self.drop_send.is_some();
+        let recv_cancel = self.drop_recv.is_some();
+        let send_code = self.drop_send_code;
+        let recv_code = self.drop_recv_code;
+        let is_server = self.is_server;
+        let send_closed = self.send_closed;
+        let recv_closed = self.recv_closed;
+
+        let stream = self.stream.take().expect("request stream already split");
+        let (send, recv) = stream.split();
+
+        let send_drop: Option<fn(&mut S::SendStream, u64)> =
+            send_cancel.then_some(reset_stream::<S::SendStream, B>);
+        let recv_drop: Option<fn(&mut S::RecvStream, u64)> =
+            recv_cancel.then_some(stop_stream::<S::RecvStream>);
 
         (
             RequestStream {
-                stream: send,
+                stream: Some(send),
                 trailers: None,
                 conn_state: self.conn_state.clone(),
                 max_field_section_size: 0,
                 send_grease_frame: self.send_grease_frame,
+                drop_send: send_drop,
+                drop_recv: None,
+                drop_send_code: send_code,
+                drop_recv_code: recv_code,
+                is_server,
+                send_closed,
+                recv_closed,
             },
             RequestStream {
-                stream: recv,
-                trailers: self.trailers,
-                conn_state: self.conn_state,
+                stream: Some(recv),
+                trailers: self.trailers.take(),
+                conn_state: self.conn_state.clone(),
                 max_field_section_size: self.max_field_section_size,
                 send_grease_frame: self.send_grease_frame,
+                drop_send: None,
+                drop_recv: recv_drop,
+                drop_send_code: send_code,
+                drop_recv_code: recv_code,
+                is_server,
+                send_closed,
+                recv_closed,
             },
         )
     }

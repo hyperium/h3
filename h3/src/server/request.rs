@@ -145,14 +145,19 @@ where
             }
         };
 
+        let mut inner = connection::RequestStream::new(
+            self.frame_stream,
+            self.max_field_section_size,
+            self.shared.clone(),
+            self.send_grease_frame,
+        );
+        inner.enable_send_cancel(Code::H3_REQUEST_CANCELLED);
+        inner.enable_recv_cancel(Code::H3_REQUEST_CANCELLED);
+        inner.set_server(true);
+
         let request_stream = RequestStream {
             request_end: self.request_end,
-            inner: connection::RequestStream::new(
-                self.frame_stream,
-                self.max_field_section_size,
-                self.shared.clone(),
-                self.send_grease_frame,
-            ),
+            inner,
         };
 
         Ok(ResolvedRequest::new(
@@ -209,6 +214,7 @@ where
                             .expect("header too big response"),
                     )
                     .await?;
+                self.request_stream.finish().await?;
 
                 return Err(StreamError::HeaderTooBig {
                     actual_size: cancel_size,

@@ -102,12 +102,12 @@ where
     /// Tell the peer to stop sending into the underlying QUIC stream
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     pub fn stop_sending(&mut self, error_code: Code) {
-        self.inner.stream.stop_sending(error_code)
+        self.inner.stop_sending(error_code)
     }
 
     /// Returns the underlying stream id
     pub fn id(&self) -> StreamId {
-        self.inner.stream.id()
+        self.inner.frame_stream_ref().id()
     }
 
     /// Check if this stream was opened during 0-RTT.
@@ -129,7 +129,7 @@ where
     where
         S: quic::Is0rtt,
     {
-        self.inner.stream.is_0rtt()
+        self.inner.frame_stream_ref().is_0rtt()
     }
 }
 
@@ -175,7 +175,7 @@ where
             });
         }
 
-        stream::write(&mut self.inner.stream, Frame::Headers(block.freeze()))
+        stream::write(self.inner.frame_stream(), Frame::Headers(block.freeze()))
             .await
             .map_err(|e| self.handle_quic_stream_error(e))?;
 
@@ -218,7 +218,7 @@ where
 
     /// Returns the underlying stream id
     pub fn send_id(&self) -> StreamId {
-        self.inner.stream.send_id()
+        self.inner.frame_stream_ref().send_id()
     }
 }
 
